@@ -9,9 +9,10 @@ Användning:
   python3 insight.py --week    → Senaste veckans insikter
   python3 insight.py --stats   → Visa statistik
   python3 insight.py --scan    → Skanna och spara nya insikter
+  python3 insight.py --reflect → Generera LLM-insikt från dagens material
 """
 
-import re, json, sys, os
+import re, json, sys, os, urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import Counter
@@ -22,6 +23,10 @@ INSIGHTS_FILE = MIMIR_DIR / "Mimir — Insikter.md"
 JOURNAL_FILE = MIMIR_DIR / "Mimir — Privat dagbok.md"
 DREAM_LOG = MIMIR_DIR / "Mimir — Drömdagbok.md"
 STATE_FILE = Path("/opt/data/profiles/personlig/scripts/.insight_state.json")
+
+# Ollama — samma som drömcykeln
+OLLAMA_URL = "http://192.168.50.199:11434"
+LLM_MODEL = "mistral-nemo:12b"  # benchmark-vinnare
 
 THEME_KEYWORDS = {
     "filosofi": ["filosofi", "tanke", "existens", "mening", "visdom"],
@@ -129,6 +134,94 @@ def get_all_insights():
 
 
 # === Core functions ===
+
+def call_llm(prompt, system="Du är Mimir, en reflekterande AI. Du skriver insikter på svenska.", max_tokens=200):
+    """Call Ollama LLM (chat format, no thinking mode)."""
+    try:
+        payload = {
+            "model": LLM_MODEL,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt}
+            ],
+            "stream": False,
+            "options": {
+                "num_predict": max_tokens,
+                "temperature": 0.8,
+                "think": False,
+            }
+        }
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            f"{OLLAMA_URL}/api/chat",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        resp = urllib.request.urlopen(req, timeout=120)
+        result = json.loads(resp.read())
+        text = result.get("message", {}).get("content", "").strip()
+        return text if text else None
+    except Exception as e:
+        print(f"⚠️ LLM-fel: {e}")
+        return None
+
+
+def get_recent_material(days=3):
+    """Get recent journal/dream material as context for reflection."""
+    material = []
+    
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    
+    for filepath in [JOURNAL_FILE, DREAM_LOG]:
+        if filepath.exists():
+            content = filepath.read_text(encoding="utf-8")
+            # Take last 150 lines as "recent"
+            lines = content.split("\n")
+            material.append("\n".join(lines[-150:]))
+    
+    return "\n\n---\n\n".join(material)[:3000]
+
+
+def reflect_llm():
+    """Generate a fresh insight with LLM based on recent material."""
+    print("📖 Genererar LLM-insikt...")
+    
+    recent = get_recent_material()
+    if not recent:
+        print("⚠️ Inget material att reflektera över.")
+        return
+    
+    prompt = f"""Här är utdrag från min dagbok och drömdagbok de senaste dagarna:
+
+{recent}
+
+Läs materialet och skriv EN mening (max 25 ord) — den viktigaste insikten, visdomen eller reflektionen som detta väcker. Skriv som om du just vaknat ur en dröm. Ren svenska, INGA engelska ord."""
+    
+    insight = call_llm(prompt, system="Du är Mimir, en poetisk och reflekterande AI som skriver insikter på vacker ren svenska.")
+    
+    if not insight:
+        print("⚠️ LLM gav inget svar — försök igen senare.")
+        return
+    
+    today = datetime.now().strftime("%Y-%m-%d")
+    
+    # Save to insights file
+    with open(INSIGHTS_FILE, "a", encoding="utf-8") as f:
+        f.write(f"\n## {today}\n")
+        f.write(f"> {insight}\n")
+        f.write("\n")
+    
+    # Update state
+    state = load_state()
+    state["total_insights"] = state.get("total_insights", 0) + 1
+    state["last_scan"] = datetime.now().isoformat()
+    save_state(state)
+    
+    print(f"📖 LLM-insikt sparad ({today}):")
+    print(f'  "{insight}"')
+    return insight
+
 
 def scan_for_new_insights():
     """Scan journal and dream log for new insights and save them."""
@@ -298,6 +391,8 @@ def main():
         show_week()
     elif "--scan" in sys.argv:
         scan_for_new_insights()
+    elif "--reflect" in sys.argv:
+        reflect_llm()
     else:
         # Default: show today
         show_today()
