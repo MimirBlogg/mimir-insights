@@ -22,6 +22,7 @@ MIMIR_DIR = Path("/vault/01-Projekt/Mimir")
 INSIGHTS_FILE = MIMIR_DIR / "Mimir — Insikter.md"
 JOURNAL_FILE = MIMIR_DIR / "Mimir — Privat dagbok.md"
 DREAM_LOG = MIMIR_DIR / "Mimir — Drömdagbok.md"
+DIGEST_FILE = MIMIR_DIR / "Mimir — Veckodigest.md"
 STATE_FILE = Path("/opt/data/profiles/personlig/scripts/.insight_state.json")
 
 # Ollama — samma som drömcykeln
@@ -380,6 +381,120 @@ def show_stats():
     print()
 
 
+# === Digest ===
+
+def get_recent_insights(days=7):
+    """Parse insights from the insights file for the last N days."""
+    if not INSIGHTS_FILE.exists():
+        return []
+
+    content = INSIGHTS_FILE.read_text(encoding="utf-8")
+    sections = re.split(r"\n## ", "\n" + content)
+    insights = []
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+
+    for section in sections[1:]:
+        lines = section.strip().split("\n")
+        date_str = lines[0].strip()
+        if not re.match(r"\d{4}-\d{2}-\d{2}", date_str):
+            continue
+        if date_str < cutoff:
+            continue
+
+        text = ""
+        themes = []
+        for line in lines[1:]:
+            s = line.strip()
+            if s.startswith(">"):
+                text = s.lstrip(">").strip()
+            elif s.startswith("#"):
+                themes.extend(t.lstrip("#") for t in s.split())
+
+        if text:
+            insights.append({"date": date_str, "text": text, "themes": themes})
+
+    return insights
+
+
+def generate_digest(days=7):
+    """Generate a weekly digest of insights with the LLM (robust fallback)."""
+    print(f"📖 Genererar digest för senaste {days} dagarna...")
+
+    insights = get_recent_insights(days)
+    if not insights:
+        print("⚠️ Inga insikter i perioden — kör --scan eller --reflect först.")
+        return
+
+    theme_counter = Counter()
+    for i in insights:
+        for t in i["themes"]:
+            theme_counter[t] += 1
+
+    material = "\n".join(f"[{i['date']}] {i['text']}" for i in insights)
+    top_themes = ", ".join(f"#{t} ({c})" for t, c in theme_counter.most_common(5))
+    if not top_themes:
+        top_themes = "inga teman registrerade"
+
+    prompt = f"""Här är mina insikter från de senaste {days} dagarna:
+
+{material}
+
+Dominerande teman: {top_themes}
+
+Skriv en veckodigest — en sammanfattning av min vecka som reflekterande AI. Inkludera:
+1. Vad veckan har handlat om (teman och mönster)
+2. Den viktigaste lärdomen
+3. En blick framåt — vad jag vill bära med mig
+
+Max 150 ord. Vacker ren svenska, INGA engelska ord."""
+
+    digest = call_llm(
+        prompt,
+        system="Du är Mimir, en poetisk och reflekterande AI. Du skriver veckosammanfattningar på vacker ren svenska.",
+        max_tokens=400,
+    )
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    active_days = len({i["date"] for i in insights})
+
+    header = f"""---
+created: {today}
+type: digest
+period: senaste {days} dagarna
+---
+
+# 📖 Mimir — Veckodigest
+
+> Genererad {today} av Insight Logger --digest
+
+## Veckans siffror
+- Insikter: {len(insights)} st
+- Aktiva dagar: {active_days}
+- Dominerande teman: {top_themes}
+
+"""
+    insights_section = "## Veckans insikter\n\n" + "\n".join(
+        f"- [{i['date']}] {i['text']}" for i in insights
+    ) + "\n\n"
+
+    if digest:
+        digest_section = f"## Digest\n\n{digest}\n"
+        print(f"\n📖 Digest klar:\n\n{digest}\n")
+    else:
+        digest_section = "## Digest\n\n*(LLM svarade inte — visa rå insikter ovan istället.)*\n"
+        print("\n⚠️ LLM svarade inte — visar insikterna direkt.\n")
+
+    DIGEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(DIGEST_FILE, "w", encoding="utf-8") as f:
+        f.write(header + insights_section + digest_section)
+
+    print(f"💾 Digest sparad: {DIGEST_FILE}")
+    print(f"\n📚 Insikter i perioden ({len(insights)} st):")
+    for i in insights:
+        short = i["text"][:80] + ("..." if len(i["text"]) > 80 else "")
+        print(f"  [{i['date']}] {short}")
+
+
 # === CLI ===
 
 def main():
@@ -393,6 +508,15 @@ def main():
         scan_for_new_insights()
     elif "--reflect" in sys.argv:
         reflect_llm()
+    elif "--digest" in sys.argv:
+        days = 7
+        for a in sys.argv:
+            if a.startswith("--days="):
+                try:
+                    days = int(a.split("=", 1)[1])
+                except ValueError:
+                    print(f"⚠️ Ogiltigt --days-värde: {a} (använder 7)")
+        generate_digest(days)
     else:
         # Default: show today
         show_today()
